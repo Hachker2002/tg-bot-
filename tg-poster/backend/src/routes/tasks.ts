@@ -18,13 +18,14 @@ router.post(
     uploadImage.array("images", 10),
     async (req: AuthRequest, res) => {
         try {
-            const { title, groupId, message, altMessage, intervalSec, targets } = req.body;
+            const { title, groupId, message, intervalSec, targets } = req.body;
             if (!groupId || !message) {
                 res.status(400).json({ error: "groupId va message majburiy" });
                 return;
             }
 
-            const isPro = req.user!.plan === "pro" || req.user!.plan === "ultra";
+            const userPlan = String(req.user!.plan || "free").toLowerCase();
+            const isPro = userPlan === "pro" || userPlan === "ultra";
             const activeCount = await Task.countDocuments({
                 userId: req.user!.id,
                 isActive: true,
@@ -36,9 +37,9 @@ router.post(
                 });
                 return;
             }
-
-            const minInterval = isPro ? 60 : 180;
-            const safeInterval = Math.max(Number(intervalSec) || minInterval, minInterval);
+            
+const minInterval = isPro ? 60 : 120;
+const safeInterval = Math.max(Number(intervalSec) || minInterval, minInterval);
 
             const files = Array.isArray(req.files)
                 ? (req.files as Express.Multer.File[])
@@ -62,13 +63,12 @@ router.post(
                 ...(title ? { title: String(title) } : {}),
                 groupId: String(groupId),
                 message: String(message),
-                altMessage: String(altMessage || ""),
                 imagePath: imagePaths[0] || null,
                 images: imagePaths,
                 ...(parsedTargets.length > 0 ? { targets: parsedTargets } : {}),
                 intervalSec: safeInterval,
                 isActive: true,
-            });
+            } as any);
 
             startTaskRunner(task);
             res.status(201).json({ task });

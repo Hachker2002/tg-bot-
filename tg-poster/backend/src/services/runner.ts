@@ -1,3 +1,5 @@
+import fs from "fs";
+import path from "path";
 import { TelegramClient } from "telegram";
 import { StringSession } from "telegram/sessions";
 import { Task, ITask } from "../models/Task";
@@ -5,18 +7,57 @@ import { User } from "../models/User";
 
 const activeTimers = new Map<string, NodeJS.Timeout>();
 
-export function makeTgClient(apiId: number, apiHash: string, sessionString = ""): TelegramClient {
+export interface NormalizedDialog {
+    id: string;
+    title: string;
+    username: string | null;
+    type: "group" | "supergroup" | "channel" | "user";
+}
+
+function resolveLocalMediaPaths(task: any): string[] {
+    const rawList: string[] =
+        Array.isArray(task.images) && task.images.length > 0
+            ? task.images
+            : Array.isArray(task.imagePaths) && task.imagePaths.length > 0
+                ? task.imagePaths
+                : task.imagePath
+                    ? [task.imagePath]
+                    : [];
+
+    return rawList
+        .map((p) => {
+            const clean = String(p).replace(/\\/g, "/").replace(/^\/+/, "");
+            const rel = clean.startsWith("uploads/") ? clean : `uploads/${clean}`;
+            return path.join(process.cwd(), rel);
+        })
+        .filter((fullPath) => fs.existsSync(fullPath));
+}
+
+export function makeTgClient(
+    apiId: number,
+    apiHash: string,
+    sessionString = "",
+    options?: { noUpdates?: boolean }
+): TelegramClient {
     const client = new TelegramClient(
         new StringSession(sessionString),
         apiId,
         apiHash,
         {
-            connectionRetries: 5,
-            retryDelay: 150,
-            timeout: 25,
-            autoReconnect: true,
+            connectionRetries: 4,
+            retryDelay: 500,
+            timeout: 20,
+            autoReconnect: false,
         }
     );
+
+    if (options?.noUpdates) {
+        const anyClient = client as unknown as {
+            _updateLoop?: () => Promise<void>;
+            addEventHandler?: (...args: unknown[]) => void;
+        };
+        anyClient._updateLoop = async () => {};
+    }
 
     client._errorHandler = async (err: Error) => {
         const msg = String(err?.message || "");
@@ -34,14 +75,19 @@ async function safeConnect(client: TelegramClient): Promise<void> {
 }
 
 async function safeDisconnect(client: TelegramClient): Promise<void> {
-    await client.disconnect().catch(() => {});
-}
-
-export interface NormalizedDialog {
-    id: string;
-    title: string;
-    username: string | null;
-    type: "group" | "supergroup" | "channel" | "user";
+    try {
+        await client.disconnect();
+    } catch {
+        // ignore
+    }
+    try {
+        const anyClient = client as unknown as { destroy?: () => Promise<void> | void };
+        if (typeof anyClient.destroy === "function") {
+            await anyClient.destroy();
+        }
+    } catch {
+        // ignore
+    }
 }
 
 export async function getAccountDialogs(params: {
@@ -49,7 +95,9 @@ export async function getAccountDialogs(params: {
     apiHash: string;
     sessionString: string;
 }) {
-    const client = makeTgClient(params.apiId, params.apiHash, params.sessionString);
+    const client = makeTgClient(params.apiId, params.apiHash, params.sessionString, {
+        noUpdates: true,
+    });
     await safeConnect(client);
 
     try {
@@ -125,29 +173,31 @@ async function executeTaskOnce(taskId: string): Promise<void> {
         return;
     }
 
-    const client = makeTgClient(apiId, apiHash, sessionString);
+    const client = makeTgClient(apiId, apiHash, sessionString, {
+        noUpdates: true,
+    });
 
     try {
         await safeConnect(client);
 
         const rawGroup = String(task.groupId).trim();
         const targetPeer = /^-?\d+$/.test(rawGroup) ? rawGroup : rawGroup;
+        const files = resolveLocalMediaPaths(task);
 
-        const lastMsgs = await client.getMessages(targetPeer, { limit: 1 });
-        const lastText = (lastMsgs[0]?.message || "").trim().toLowerCase();
-
-        const finalText =
-            lastText === "salom" && task.altMessage.trim()
-                ? task.altMessage
-                : task.message;
-
-        if (task.imagePath) {
+        if (files.length > 1) {
             await client.sendMessage(targetPeer, {
-                message: finalText,
-                file: task.imagePath,
+                message: task.message,
+                file: files,
+            });
+        } else if (files.length === 1) {
+            await client.sendMessage(targetPeer, {
+                message: task.message,
+                file: files[0],
             });
         } else {
-            await client.sendMessage(targetPeer, { message: finalText });
+            await client.sendMessage(targetPeer, {
+                message: task.message,
+            });
         }
 
         await Task.findByIdAndUpdate(taskId, { lastSentAt: new Date() });
