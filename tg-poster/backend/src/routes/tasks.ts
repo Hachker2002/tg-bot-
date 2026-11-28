@@ -15,16 +15,16 @@ router.get("/", async (req: AuthRequest, res) => {
 
 router.post(
     "/",
-    uploadImage.single("image"),
+    uploadImage.array("images", 10),
     async (req: AuthRequest, res) => {
         try {
-            const { groupId, message, altMessage, intervalSec } = req.body;
+            const { title, groupId, message, altMessage, intervalSec, targets } = req.body;
             if (!groupId || !message) {
                 res.status(400).json({ error: "groupId va message majburiy" });
                 return;
             }
 
-            const isPro = req.user!.plan === "pro";
+            const isPro = req.user!.plan === "pro" || req.user!.plan === "ultra";
             const activeCount = await Task.countDocuments({
                 userId: req.user!.id,
                 isActive: true,
@@ -40,12 +40,32 @@ router.post(
             const minInterval = isPro ? 60 : 180;
             const safeInterval = Math.max(Number(intervalSec) || minInterval, minInterval);
 
+            const files = Array.isArray(req.files)
+                ? (req.files as Express.Multer.File[])
+                : [];
+            const imagePaths = files.map((f) => path.join("uploads", f.filename));
+
+            let parsedTargets: any[] = [];
+            if (targets) {
+                try {
+                    const raw = typeof targets === "string" ? JSON.parse(targets) : targets;
+                    if (Array.isArray(raw)) {
+                        parsedTargets = raw;
+                    }
+                } catch {
+                    parsedTargets = [];
+                }
+            }
+
             const task = await Task.create({
                 userId: req.user!.id,
+                ...(title ? { title: String(title) } : {}),
                 groupId: String(groupId),
                 message: String(message),
                 altMessage: String(altMessage || ""),
-                imagePath: req.file ? path.join("uploads", req.file.filename) : null,
+                imagePath: imagePaths[0] || null,
+                images: imagePaths,
+                ...(parsedTargets.length > 0 ? { targets: parsedTargets } : {}),
                 intervalSec: safeInterval,
                 isActive: true,
             });
@@ -70,6 +90,23 @@ router.post("/:id/stop", async (req: AuthRequest, res) => {
     }
     stopTaskRunner(String(task._id));
     res.json({ ok: true, task });
+});
+
+router.delete("/:id", async (req: AuthRequest, res) => {
+    try {
+        const deleted = await Task.findOneAndDelete({
+            _id: req.params.id,
+            userId: req.user!.id,
+        });
+        if (!deleted) {
+            res.status(404).json({ error: "Vazifa topilmadi" });
+            return;
+        }
+        stopTaskRunner(String(deleted._id));
+        res.json({ ok: true, id: req.params.id });
+    } catch (err: any) {
+        res.status(500).json({ error: err.message });
+    }
 });
 
 export default router;

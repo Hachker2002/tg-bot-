@@ -6,12 +6,42 @@ import { User } from "../models/User";
 const activeTimers = new Map<string, NodeJS.Timeout>();
 
 export function makeTgClient(apiId: number, apiHash: string, sessionString = ""): TelegramClient {
-    return new TelegramClient(
+    const client = new TelegramClient(
         new StringSession(sessionString),
         apiId,
         apiHash,
-        { connectionRetries: 3 }
+        {
+            connectionRetries: 5,
+            retryDelay: 150,
+            timeout: 25,
+            autoReconnect: true,
+        }
     );
+
+    client._errorHandler = async (err: Error) => {
+        const msg = String(err?.message || "");
+        if (msg.includes("TIMEOUT")) {
+            return;
+        }
+        console.error("GramJS client xatosi:", msg || err);
+    };
+
+    return client;
+}
+
+async function safeConnect(client: TelegramClient): Promise<void> {
+    await client.connect();
+}
+
+async function safeDisconnect(client: TelegramClient): Promise<void> {
+    await client.disconnect().catch(() => {});
+}
+
+export interface NormalizedDialog {
+    id: string;
+    title: string;
+    username: string | null;
+    type: "group" | "supergroup" | "channel" | "user";
 }
 
 export async function getAccountDialogs(params: {
@@ -20,53 +50,64 @@ export async function getAccountDialogs(params: {
     sessionString: string;
 }) {
     const client = makeTgClient(params.apiId, params.apiHash, params.sessionString);
-    await client.connect();
+    await safeConnect(client);
 
     try {
-        const dialogs = await client.getDialogs({ limit: 100 });
+        const rawDialogs = await Promise.race([
+            client.getDialogs({ limit: 100 }),
+            new Promise<never>((_, reject) =>
+                setTimeout(() => reject(new Error("getDialogs vaqti tugadi (TIMEOUT)")), 15000)
+            ),
+        ]);
+
         const channels: Array<{ id: string; title: string; username?: string }> = [];
         const groups: Array<{ id: string; title: string; username?: string }> = [];
         const users: Array<{ id: string; name: string; username?: string }> = [];
+        const dialogs: NormalizedDialog[] = [];
 
-        for (const d of dialogs) {
-            const entity: any = d.entity;
-            const id = String(d.id);
+        for (const d of rawDialogs) {
+            try {
+                const entity: any = d.entity;
+                const id = String(d.id ?? "");
+                if (!id) continue;
 
-            if (d.isChannel) {
-                if (entity?.broadcast) {
-                    channels.push({
-                        id,
-                        title: d.title || "Nomsiz kanal",
-                        username: entity?.username,
-                    });
-                } else {
-                    groups.push({
-                        id,
-                        title: d.title || "Nomsiz superguruh",
-                        username: entity?.username,
-                    });
+                const username = entity?.username ? String(entity.username) : null;
+
+                if (d.isChannel) {
+                    if (entity?.broadcast) {
+                        const title = d.title || entity?.title || "Nomsiz kanal";
+                        channels.push({ id, title, username: username || undefined });
+                        dialogs.push({ id, title, username, type: "channel" });
+                    } else {
+                        const title = d.title || entity?.title || "Nomsiz superguruh";
+                        groups.push({ id, title, username: username || undefined });
+                        dialogs.push({ id, title, username, type: "supergroup" });
+                    }
+                } else if (d.isGroup) {
+                    const title = d.title || entity?.title || "Nomsiz guruh";
+                    groups.push({ id, title, username: username || undefined });
+                    dialogs.push({ id, title, username, type: "group" });
+                } else if (d.isUser && !entity?.bot) {
+                    const name =
+                        [entity?.firstName, entity?.lastName].filter(Boolean).join(" ").trim() ||
+                        entity?.username ||
+                        "Noma'lum";
+                    users.push({ id, name, username: username || undefined });
+                    dialogs.push({ id, title: name, username, type: "user" });
                 }
-            } else if (d.isGroup) {
-                groups.push({
-                    id,
-                    title: d.title || "Nomsiz guruh",
-                    username: entity?.username,
-                });
-            } else if (d.isUser && !entity?.bot) {
-                const name =
-                    [entity?.firstName, entity?.lastName].filter(Boolean).join(" ") ||
-                    "Noma'lum";
-                users.push({
-                    id,
-                    name,
-                    username: entity?.username,
-                });
+            } catch {
+                // Bitta dialogda xato bo'lsa, qolganlarini baribir o'qish davom etadi
             }
         }
 
-        return { channels, groups, users };
+        return {
+            dialogs,
+            channels,
+            groups,
+            users,
+        };
     } finally {
-        await client.disconnect();
+        await safeDisconnect(client);
     }
 }
 
@@ -75,9 +116,9 @@ async function executeTaskOnce(taskId: string): Promise<void> {
     if (!task || !task.isActive) return;
 
     const owner = await User.findById(task.userId);
-    const apiId = owner?.tgApiId || Number(process.env.TG_API_ID);
-    const apiHash = owner?.tgApiHash || process.env.TG_API_HASH || "";
-    const sessionString = owner?.tgSession || "";
+    const apiId = Number(owner?.tgApiId || 0);
+    const apiHash = String(owner?.tgApiHash || "").trim();
+    const sessionString = String(owner?.tgSession || "").trim();
 
     if (!apiId || !apiHash || !sessionString) {
         console.warn(`Task ${taskId}: Telegram sessiya ulanmagan`);
@@ -85,12 +126,12 @@ async function executeTaskOnce(taskId: string): Promise<void> {
     }
 
     const client = makeTgClient(apiId, apiHash, sessionString);
-    await client.connect();
 
     try {
-        const targetPeer = /^-?\d+$/.test(task.groupId)
-            ? Number(task.groupId)
-            : task.groupId;
+        await safeConnect(client);
+
+        const rawGroup = String(task.groupId).trim();
+        const targetPeer = /^-?\d+$/.test(rawGroup) ? rawGroup : rawGroup;
 
         const lastMsgs = await client.getMessages(targetPeer, { limit: 1 });
         const lastText = (lastMsgs[0]?.message || "").trim().toLowerCase();
@@ -122,7 +163,7 @@ async function executeTaskOnce(taskId: string): Promise<void> {
             console.error(`Task ${taskId} xatosi:`, err?.message || err);
         }
     } finally {
-        await client.disconnect();
+        await safeDisconnect(client);
     }
 }
 

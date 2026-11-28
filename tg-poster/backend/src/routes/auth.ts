@@ -10,6 +10,10 @@ import {
 
 const router = Router();
 
+function getConfiguredAdminEmail(): string {
+    return (process.env.ADMIN_EMAIL || "").toLowerCase().trim();
+}
+
 router.post("/register", async (req, res) => {
     try {
         const { name, email, password } = req.body;
@@ -25,7 +29,7 @@ router.post("/register", async (req, res) => {
             return;
         }
 
-        const adminEmail = (process.env.ADMIN_EMAIL || "").toLowerCase().trim();
+        const adminEmail = getConfiguredAdminEmail();
         const role: "user" | "admin" =
             adminEmail && normalizedEmail === adminEmail ? "admin" : "user";
 
@@ -58,10 +62,18 @@ router.post("/register", async (req, res) => {
 router.post("/login", async (req, res) => {
     try {
         const { email, password } = req.body;
-        const user = await User.findOne({ email: String(email).toLowerCase().trim() });
+        const normalizedEmail = String(email || "").toLowerCase().trim();
+        const user = await User.findOne({ email: normalizedEmail });
+
         if (!user || !verifyPassword(String(password || ""), user.passwordHash)) {
             res.status(401).json({ error: "Email yoki parol noto'g'ri" });
             return;
+        }
+
+        const adminEmail = getConfiguredAdminEmail();
+        if (adminEmail && normalizedEmail === adminEmail && user.role !== "admin") {
+            user.role = "admin";
+            await user.save();
         }
 
         const token = signToken({ id: String(user._id), role: user.role });
