@@ -436,5 +436,47 @@ router.put("/promo-banner", async (req: AuthRequest, res: Response) => {
     res.status(500).json({ error: err.message });
   }
 });
+// Bir nechta bannerni birdan yuklash (admin)
+router.post("/promo-banners/bulk", async (req: AuthRequest, res: Response) => {
+  try {
+    const rawList = Array.isArray(req.body?.banners)
+      ? req.body.banners
+      : Array.isArray(req.body)
+        ? req.body
+        : [];
 
+    if (rawList.length === 0) {
+      res.status(400).json({ error: "Kamida bitta banner yuboring" });
+      return;
+    }
+
+    const payloads = rawList.map((item: Record<string, unknown>, idx: number) => {
+      const built = buildBannerPayload(item || {});
+      return {
+        ...built,
+        order:
+          item?.order !== undefined && Number.isFinite(Number(item.order))
+            ? Number(item.order)
+            : idx,
+      };
+    });
+
+    const invalidIndex = payloads.findIndex((p: { enabled: any; title: any; }) => p.enabled && !p.title);
+    if (invalidIndex !== -1) {
+      res.status(400).json({
+        error: `${invalidIndex + 1}-banner faol bo'lishi uchun sarlavha kiriting`,
+      });
+      return;
+    }
+
+    const created = await PromoBanner.insertMany(payloads);
+    res.status(201).json({
+      ok: true,
+      message: `${created.length} ta reklama banneri qo'shildi`,
+      banners: created,
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
 export default router;
